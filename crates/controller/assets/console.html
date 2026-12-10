@@ -521,8 +521,14 @@ body.out .in { display: none; }
         </div>
       </form>
       <aside class="field">
-        <span class="flabel">自动封面 · 1146×717</span>
-        <div class="cover" aria-label="封面预览"><div class="c1" id="c1"></div><div class="c2" id="c2"></div></div>
+        <span class="flabel">默认封面 · 1146×717</span>
+        <img class="cover-img" id="t-cover" alt="封面预览" hidden style="width:100%">
+        <div class="cover" id="t-cover-blank" aria-label="封面预览"><div class="c1" id="c1"></div><div class="c2" id="c2"></div></div>
+        <div class="inline" id="t-cover-acts" hidden>
+          <button class="btn-ghost" type="button" id="t-bg-pick">上传图片</button>
+          <button class="danger" type="button" id="t-bg-clear" data-danger="确认去掉？" hidden>去掉背景</button>
+          <input type="file" accept="image/*" id="t-bgfile" hidden>
+        </div>
         <span class="hint" id="c-hint"></span>
       </aside>
     </div>
@@ -731,9 +737,9 @@ function editorHTML(isNew) {
       <div class="field"><label for="f-grace">下播宽限</label><div class="inline"><input class="field-box mono" id="f-grace" value="${d.grace != null ? d.grace / 60 : ''}" inputmode="numeric" placeholder="5" style="width:5.5rem"><span class="unit">分钟内重新开播算同一场</span></div></div>
       <div class="field"><span class="flabel" id="l-fqn">画质</span><div class="select" data-select="room-qn" aria-labelledby="l-fqn"></div><span class="hint">按直播间地址的平台选档；没有这一档时自动降档，下一场生效。</span></div>
       ${isNew ? '' : `<div class="field span2"><span class="flabel">封面背景</span>
-        <img class="cover-img" id="f-cover" src="/api/rooms/${enc(d.name)}/cover" alt="封面预览">
-        <div class="inline"><button class="btn-ghost" type="button" data-act="bg-pick">${d.cover_bg ? '换一张' : '上传图片'}</button><button class="danger" type="button" data-danger="确认去掉？" data-act="bg-clear"${d.cover_bg ? '' : ' hidden'}>去掉背景</button><input type="file" accept="image/*" id="f-bgfile" hidden></div>
-        <span class="hint">居中裁成 1146×717、压暗一半垫在字下面；上传即生效，下一次投稿起使用。预览用已保存的显示名和此刻的时间。</span></div>`}
+        <img class="cover-img" id="f-cover" src="${roomCoverSrc(d.name)}" alt="封面预览">
+        <div class="inline"><button class="btn-ghost" type="button" data-act="bg-pick"></button><button class="danger" type="button" data-danger="确认去掉？" data-act="bg-clear" hidden></button><input type="file" accept="image/*" id="f-bgfile" hidden></div>
+        <span class="hint" id="f-cover-hint"></span></div>`}
       <div class="field span2"><button type="button" class="switch" role="switch" id="f-tail" aria-checked="${d.tail_upload}"><span class="track"></span>边录边传</button><span class="hint">每切一段就上传，下播后几分钟内就能投稿；需要按大小切段。</span></div>
     </div>
     <div class="form-foot">
@@ -755,10 +761,13 @@ function editorLi() {
   mountSelect($('[data-select="room-tpl"]', li), templates.map(t => ({ v: t.id, label: t.name, sub: accName(t.account_id) })), draft.template_id, v => {
     if (accOf(v) !== accOf(draft.template_id)) draft.season_section_id = null;   // 合集是按账号的，换账号就清掉
     draft.template_id = v; renderRoomTags(); mountSeason(li, accOf(v));
+    syncRoomCoverUI(li);
+    if (r && !draft.cover_bg) $('#f-cover', li).src = roomCoverSrc(r.name, v, true);
   });
   mountSeason(li, accOf(draft.template_id));
   mountQuality(li);
   renderRoomTags(false, li);
+  syncRoomCoverUI(li);
   return li;
 }
 
@@ -855,8 +864,13 @@ $('#rooms').addEventListener('input', e => {
 });
 $('#rooms').addEventListener('change', async e => {
   if (e.target.id !== 'f-bgfile' || !e.target.files[0]) return;
-  const err = $('#f-err');
-  try { await setCoverBg(open, await coverJpeg(e.target.files[0])); err.hidden = true; } catch (x) { fail(err, x); }
+  const err = $('#f-err'), editing = draft, name = open;
+  try {
+    await setCoverBg(name, await coverJpeg(e.target.files[0]));
+    if (draft === editing && err) err.hidden = true;
+  } catch (x) {
+    if (draft === editing && err) fail(err, x);
+  }
   e.target.value = '';
 });
 // 按封面尺寸居中裁切（同 CSS object-fit: cover），压成 JPEG
@@ -865,17 +879,42 @@ async function coverJpeg(file) {
   const W = 1146, H = 717, k = Math.max(W / img.width, H / img.height);
   const c = Object.assign(document.createElement('canvas'), { width: W, height: H });
   c.getContext('2d').drawImage(img, (W - img.width * k) / 2, (H - img.height * k) / 2, img.width * k, img.height * k);
-  return new Promise(ok => c.toBlob(ok, 'image/jpeg', 0.9));
+  img.close?.();
+  return new Promise((ok, bad) => c.toBlob(b => b ? ok(b) : bad(new Error('封面编码失败，换一张试试')), 'image/jpeg', 0.9));
+}
+const roomCoverSrc = (name, tplId, bust) => {
+  const qs = [];
+  if (tplId != null) qs.push(`template_id=${enc(tplId)}`);
+  if (bust) qs.push(`t=${Date.now()}`);
+  return `/api/rooms/${enc(name)}/cover` + (qs.length ? `?${qs.join('&')}` : '');
+};
+// 模板是否有默认封面背景
+const tplHasBg = tplId => !!templates.find(t => t.id === tplId)?.cover_bg;
+function syncRoomCoverUI(root = document) {
+  const pick = $('[data-act="bg-pick"]', root), clear = $('[data-act="bg-clear"]', root), hint = $('#f-cover-hint', root);
+  if (!pick || !clear || !hint) return;
+  const has = !!draft.cover_bg, inherited = tplHasBg(draft.template_id);
+  disarm(clear);
+  pick.textContent = has ? '换一张' : inherited ? '覆盖背景' : '上传图片';
+  clear.hidden = !has;
+  clear.textContent = inherited ? '恢复模板默认' : '去掉背景';
+  clear.dataset.danger = inherited ? '确认恢复模板默认？' : '确认去掉？';
+  hint.textContent = has
+    ? '已设置房间专属背景（覆盖模板默认）；居中裁成 1146×717，上传即生效，下一次投稿起使用。预览用已保存的显示名和此刻的时间。'
+    : inherited
+      ? '当前沿用模板默认背景；上传图片可单独覆盖此房间，居中裁成 1146×717，上传即生效。'
+      : '当前与模板均未设置背景，使用纯黑底；上传图片会居中裁成 1146×717，上传即生效。预览用已保存的显示名和此刻的时间。';
 }
 // 上传或去掉（blob 为空）背景，就地更新预览和按钮，不重画表单（没保存的输入还在）
 async function setCoverBg(name, blob) {
   await api(blob ? 'PUT' : 'DELETE', `/api/rooms/${enc(name)}/cover`, blob);
   const has = !!blob, r = rooms.find(x => x.name === name);
   if (r) r.cover_bg = has;
+  if (open !== name || !draft) return;
   draft.cover_bg = has;
-  $('#f-cover').src = `/api/rooms/${enc(name)}/cover?t=${Date.now()}`;
-  $('[data-act="bg-pick"]').textContent = has ? '换一张' : '上传图片';
-  $('[data-act="bg-clear"]').hidden = !has;
+  const img = $('#f-cover');
+  if (img) img.src = roomCoverSrc(name, draft.template_id, true);
+  syncRoomCoverUI();
 }
 $('#rooms').addEventListener('click', async e => {
   if (e.target.closest('[data-goto]')) { location.hash = '#submits'; return; }
@@ -963,19 +1002,34 @@ $('#rooms').addEventListener('click', async e => {
         mountSeason(t.closest('li'), acc);
       } finally { t.disabled = false; }
     }
-    if (act === 'bg-clear') { await setCoverBg(name, null); err.hidden = true; }
+    if (act === 'bg-clear') {
+      const editing = draft;
+      await setCoverBg(name, null);
+      if (draft === editing && err) err.hidden = true;
+    }
     if (act === 'end') { await api('POST', `/api/rooms/${enc(name)}/end`); open = null; await refresh(); }
     if (act === 'delete') { await api('DELETE', `/api/rooms/${enc(name)}`); open = null; await refresh(); }
   } catch (e) { fail(err, e); }
 });
 
 // 危险按钮原地二次确认：第一下变文字，3 秒内再点才执行
+function disarm(btn) {
+  if (!btn) return;
+  clearTimeout(btn._armTimer);
+  btn._armTimer = null;
+  if (btn.classList.contains('arm')) {
+    if (btn.dataset.orig != null) btn.textContent = btn.dataset.orig;
+    btn.classList.remove('arm');
+  }
+  delete btn.dataset.orig;
+}
 function armed(btn) {
-  if (btn.classList.contains('arm')) return true;
+  if (btn.classList.contains('arm')) { disarm(btn); return true; }
+  clearTimeout(btn._armTimer);
   btn.dataset.orig = btn.textContent;
   btn.textContent = btn.dataset.danger;
   btn.classList.add('arm');
-  setTimeout(() => { if (btn.isConnected) { btn.textContent = btn.dataset.orig; btn.classList.remove('arm'); } }, 3000);
+  btn._armTimer = setTimeout(() => { if (btn.isConnected) disarm(btn); }, 3000);
   return false;
 }
 
@@ -1422,13 +1476,71 @@ function sample() {
   const r = using.find(r => r.session) || using[0] || rooms[0];
   return { r, title: r?.session?.title || '直播标题', at: new Date(r?.session?.started_at || Date.now()) };
 }
+const tplCoverSrc = id => `/api/templates/${id}/cover`;
+function syncTplCoverUI(bust = false) {
+  const img = $('#t-cover'), blank = $('#t-cover-blank'), acts = $('#t-cover-acts');
+  const pick = $('#t-bg-pick'), clear = $('#t-bg-clear');
+  disarm(clear);
+  if (!tpl?.id) {
+    img.hidden = true; blank.hidden = false; acts.hidden = true;
+    return;
+  }
+  img.hidden = false; blank.hidden = true; acts.hidden = false;
+  img.src = bust ? `${tplCoverSrc(tpl.id)}?t=${Date.now()}` : tplCoverSrc(tpl.id);
+  const has = !!tpl.cover_bg;
+  pick.textContent = has ? '换一张' : '上传图片';
+  clear.hidden = !has;
+}
+async function setTemplateCoverBg(id, blob) {
+  await api(blob ? 'PUT' : 'DELETE', `/api/templates/${id}/cover`, blob);
+  const has = !!blob, t = templates.find(x => x.id === id);
+  if (t) t.cover_bg = has;
+  if (open && open !== '__new' && draft && draft.template_id === id) {
+    syncRoomCoverUI($('#rooms'));
+    if (!draft.cover_bg) {
+      const fCover = $('#f-cover');
+      if (fCover) fCover.src = roomCoverSrc(open, draft.template_id, true);
+    }
+  }
+  if (tpl && tpl.id === id) {
+    tpl.cover_bg = has;
+    syncTplCoverUI(true);
+    renderTitle();
+  }
+}
+$('#t-bg-pick').onclick = () => $('#t-bgfile').click();
+$('#t-bgfile').onchange = async e => {
+  if (!e.target.files[0] || !tpl?.id) return;
+  const err = $('#t-err'), editing = tpl;
+  try {
+    await setTemplateCoverBg(editing.id, await coverJpeg(e.target.files[0]));
+    if (tpl === editing) err.hidden = true;
+  } catch (x) {
+    if (tpl === editing) fail(err, x);
+  }
+  e.target.value = '';
+};
+$('#t-bg-clear').onclick = async e => {
+  if (!tpl?.id || !armed(e.currentTarget)) return;
+  const err = $('#t-err'), editing = tpl;
+  try {
+    await setTemplateCoverBg(editing.id, null);
+    if (tpl === editing) err.hidden = true;
+  } catch (x) {
+    if (tpl === editing) fail(err, x);
+  }
+};
 function renderTitle() {
   const { r, title, at } = sample();
   const s = strftime(tTitle.value.replace('{name}', r?.name ?? '房间名').replace('{title}', title).replace('{url}', r?.session?.source_url || r?.url || ''), at);
   $('#t-render').innerHTML = `${esc(r ? shown(r) : '示例')}${r?.session ? '本场' : ''}会生成：<b>${esc(s)}</b> <span class="mono">${[...s].length}/80</span>`;
   $('#c1').textContent = r ? shown(r) : '主播名';
   $('#c2').textContent = strftime('%Y-%m-%d %H点场', at);
-  $('#c-hint').textContent = `用「${r ? shown(r) : '示例'}」${r?.session ? '本场' : ''}的数据预览；每场按开播时间生成，跨机接力也是同一张。`;
+  $('#c-hint').textContent = !tpl?.id
+    ? '保存模板后可上传默认封面背景；未设置且房间也未设置时使用纯黑底。'
+    : tpl.cover_bg
+      ? '已设置模板默认背景，使用本模板且未单独设背景的房间会自动沿用；居中裁成 1146×717，上传即生效。'
+      : '未设置默认背景；使用本模板的房间若也未设置背景，则使用纯黑底。上传图片会居中裁成 1146×717，立即生效。';
 }
 tTitle.oninput = renderTitle;
 $('#t-name').oninput = e => $('#tpl-h1').textContent = e.target.value || '未命名模板';
@@ -1530,15 +1642,17 @@ async function loadAccountLists() {
 
 function openTemplate(id) {
   const t = templates.find(t => String(t.id) === id);
-  tpl = t ? structuredClone(t) : { id: 0, name: '', account_id: accounts[0]?.id, title: '{name} {title} %Y-%m-%d', desc: '', tid: null, human_type2: null, tag: '', copyright: 2, source: '{url}', is_only_self: false, no_disturbance: false };
+  tpl = t ? structuredClone(t) : { id: 0, name: '', account_id: accounts[0]?.id, title: '{name} {title} %Y-%m-%d', desc: '', tid: null, human_type2: null, tag: '', copyright: 2, source: '{url}', is_only_self: false, no_disturbance: false, cover_bg: false };
   $('#tpl-h1').textContent = tpl.name || '新建模板';
   $('#t-name').value = tpl.name; tTitle.value = tpl.title; $('#t-desc').value = tpl.desc; $('#t-source').value = tpl.source;
   tags = splitTags(tpl.tag); renderTags($('#t-tags'), tags);
   setCopyright(tpl.copyright);
   $('#t-self').setAttribute('aria-checked', tpl.is_only_self);
   $('#t-quiet').setAttribute('aria-checked', tpl.no_disturbance);
+  disarm($('#t-delete'));
   $('#t-delete').hidden = !t; $('#t-err').hidden = true;
   mountSelect($('[data-select="acc"]'), accounts.map(a => ({ v: a.id, label: a.name, sub: 'uid ' + a.mid })), tpl.account_id, v => { tpl.account_id = v; loadAccountLists(); });
+  syncTplCoverUI();
   loadAccountLists(); renderTitle();
 }
 $('#t-save').onclick = async () => {
