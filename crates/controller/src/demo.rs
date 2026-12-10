@@ -347,6 +347,7 @@ const SHIM: &str = r#"<script>
   const D = __DEMO__;
   const reply = (v, status = 200) => Promise.resolve(new Response(JSON.stringify(v), { status, headers: { 'content-type': 'application/json' } }));
   window.__demoCover = name => D.covers[name] || '';
+  window.__demoTplCover = id => D.tplCovers[id] || '';
   window.fetch = (path, opt = {}) => {
     const method = (opt.method || 'GET').toUpperCase();
     const p = decodeURIComponent(String(path).split('?')[0]);
@@ -435,18 +436,35 @@ async fn console_demo() {
             Value::String(format!("data:image/jpeg;base64,{}", base64(&jpeg))),
         );
     }
+    let mut tpl_covers = Map::new();
+    if let Some(tpls) = fixtures.get("/api/templates").and_then(Value::as_array) {
+        for t in tpls {
+            if let Some(id) = t.get("id").and_then(Value::as_i64) {
+                let jpeg = get(&format!("/api/templates/{id}/cover")).await;
+                tpl_covers.insert(
+                    id.to_string(),
+                    Value::String(format!("data:image/jpeg;base64,{}", base64(&jpeg))),
+                );
+            }
+        }
+    }
     let favicon = get("/favicon.svg").await;
 
     let mut page = String::from_utf8(get("/").await.to_vec()).unwrap();
     replace_once(&mut page, r#"href="/favicon.svg""#, r#"href="favicon.svg""#);
     replace_once(
         &mut page,
-        r#"src="/api/rooms/${enc(d.name)}/cover""#,
-        r#"src="${__demoCover(d.name)}""#,
+        "const roomCoverSrc = (name, tplId, bust) => {\n  const qs = [];\n  if (tplId != null) qs.push(`template_id=${enc(tplId)}`);\n  if (bust) qs.push(`t=${Date.now()}`);\n  return `/api/rooms/${enc(name)}/cover` + (qs.length ? `?${qs.join('&')}` : '');\n};",
+        "const roomCoverSrc = name => __demoCover(name);",
+    );
+    replace_once(
+        &mut page,
+        r#"const tplCoverSrc = id => `/api/templates/${id}/cover`;"#,
+        r#"const tplCoverSrc = id => __demoTplCover(id);"#,
     );
     let shim = SHIM.replace(
         "__DEMO__",
-        &json!({"get": fixtures, "covers": covers}).to_string(),
+        &json!({"get": fixtures, "covers": covers, "tplCovers": tpl_covers}).to_string(),
     );
     replace_once(&mut page, "<script", &format!("{shim}<script"));
     replace_once(

@@ -6,7 +6,7 @@
 use crate::{App, db, now_ms};
 use argon2::password_hash::rand_core::{OsRng, RngCore};
 use argon2::{PasswordHash, PasswordVerifier};
-use axum::extract::{Path, Request, State};
+use axum::extract::{Path, Query, Request, State};
 use axum::http::{HeaderMap, StatusCode, Uri, header};
 use axum::middleware::{self, Next};
 use axum::response::{Html, IntoResponse, Response};
@@ -88,6 +88,15 @@ pub struct RoomView {
     /// 最近一场已结束直播的开录时刻（unix 毫秒）；没有已结束场次为空。
     pub last_live_started_at: Option<i64>,
     /// 上传过封面背景。
+    pub cover_bg: bool,
+}
+
+/// 模板列表/详情里的一项：配置加是否上传了默认封面背景。
+#[derive(Debug, Serialize)]
+pub struct TemplateView {
+    #[serde(flatten)]
+    pub template: db::Template,
+    /// 上传过默认封面背景。
     pub cover_bg: bool,
 }
 
@@ -404,11 +413,15 @@ impl App {
 
     /// 设置（`Some`，须是 [`crate::cover::background`] 认的 JPEG）或去掉房间的封面背景，下次投稿起生效。
     pub fn set_cover_bg(&self, name: &str, jpeg: Option<&[u8]>) -> Result<()> {
-        self.get_room(name)?;
         if let Some(j) = jpeg {
             crate::cover::background(j).map_err(Error::Bad)?;
         }
-        db::set_cover_bg(&self.db(), name, jpeg)?;
+        let conn = self.db();
+        match db::room(&conn, name)? {
+            Some(r) if !r.deleted => {}
+            _ => return Err(Error::NotFound),
+        }
+        db::set_cover_bg(&conn, name, jpeg)?;
         info!(
             room = name,
             set = jpeg.is_some(),
@@ -417,18 +430,86 @@ impl App {
         Ok(())
     }
 
-    /// 封面预览：用房间现在的显示名、背景和此刻的时间生成。
-    pub fn cover_preview(&self, name: &str) -> Result<Vec<u8>> {
-        let room = self.get_room(name)?;
-        let bg = db::cover_bg(&self.db(), name)?;
+    /// 封面预览：用房间现在的显示名、生效背景（房间优先，其次模板默认，都没设则黑底）和此刻的时间生成。
+    /// `template_id` 可选覆盖房间的模板，用于房间编辑页切换模板但尚未保存时的即时预览。
+    pub fn cover_preview(&self, name: &str, template_id: Option<i64>) -> Result<Vec<u8>> {
+        let (line1, bg) = {
+            let conn = self.db();
+            let room = match db::room(&conn, name)? {
+                Some(r) if !r.deleted => r,
+                _ => return Err(Error::NotFound),
+            };
+            let tpl_id = match template_id {
+                Some(tid) => {
+                    db::template(&conn, tid)?.ok_or(Error::NotFound)?;
+                    tid
+                }
+                None => room.template_id,
+            };
+            let bg = db::effective_cover_bg(&conn, name, tpl_id)?;
+            (room.display_name().to_string(), bg)
+        };
         let at = chrono::Utc::now()
             .with_timezone(&self.tz)
             .format(crate::cover::TIME_FORMAT)
             .to_string();
-        Ok(crate::cover::render(
-            bg.as_deref(),
-            &[room.display_name(), &at],
-        ))
+        Ok(crate::cover::render(bg.as_deref(), &[&line1, &at]))
+    }
+
+    /// 设置（`Some`，须是 [`crate::cover::background`] 认的 JPEG）或去掉模板的默认封面背景，下次投稿起生效。
+    pub fn set_template_cover_bg(&self, id: i64, jpeg: Option<&[u8]>) -> Result<()> {
+        if let Some(j) = jpeg {
+            crate::cover::background(j).map_err(Error::Bad)?;
+        }
+        let conn = self.db();
+        db::template(&conn, id)?.ok_or(Error::NotFound)?;
+        db::set_template_cover_bg(&conn, id, jpeg)?;
+        info!(
+            template_id = id,
+            set = jpeg.is_some(),
+            "template cover background changed"
+        );
+        Ok(())
+    }
+
+    /// 模板默认封面预览：用该模板下第一个在用房间的显示名（没有则用模板名）、模板默认背景和此刻的时间生成。
+    pub fn template_cover_preview(&self, id: i64) -> Result<Vec<u8>> {
+        let (line1, bg) = {
+            let conn = self.db();
+            let tpl = db::template(&conn, id)?.ok_or(Error::NotFound)?;
+            let bg = db::template_cover_bg(&conn, id)?;
+            let rooms = db::rooms(&conn)?;
+            let line1 = rooms
+                .iter()
+                .find(|r| !r.deleted && r.template_id == id)
+                .map(|r| r.display_name().to_string())
+                .unwrap_or(tpl.name);
+            (line1, bg)
+        };
+        let at = chrono::Utc::now()
+            .with_timezone(&self.tz)
+            .format(crate::cover::TIME_FORMAT)
+            .to_string();
+        Ok(crate::cover::render(bg.as_deref(), &[&line1, &at]))
+    }
+
+    pub fn template_views(&self) -> Result<Vec<TemplateView>> {
+        let conn = self.db();
+        let bgs = db::cover_bg_templates(&conn)?;
+        Ok(db::templates(&conn)?
+            .into_iter()
+            .map(|template| TemplateView {
+                cover_bg: bgs.contains(&template.id),
+                template,
+            })
+            .collect())
+    }
+
+    pub fn template_view(&self, id: i64) -> Result<TemplateView> {
+        let conn = self.db();
+        let template = db::template(&conn, id)?.ok_or(Error::NotFound)?;
+        let cover_bg = db::template_cover_bg(&conn, id)?.is_some();
+        Ok(TemplateView { template, cover_bg })
     }
 
     pub fn order_rooms(&self, names: &[String]) -> Result<()> {
@@ -1033,6 +1114,12 @@ pub fn routes(app: Arc<App>) -> Router<Arc<App>> {
             "/api/templates/{id}",
             get(get_template).put(put_template).delete(delete_template),
         )
+        .route(
+            "/api/templates/{id}/cover",
+            get(template_cover_preview)
+                .put(put_template_cover_bg)
+                .delete(delete_template_cover_bg),
+        )
         .route("/api/accounts", get(list_accounts))
         .route(
             "/api/accounts/{id}",
@@ -1166,8 +1253,24 @@ async fn end_room(State(app): S, Path(name): Path<String>) -> Result<Json<Value>
     app.end_room(&name).map(|n| Json(json!({ "ended": n })))
 }
 
-async fn cover_preview(State(app): S, Path(name): Path<String>) -> Result<Response> {
-    let jpeg = app.cover_preview(&name)?;
+#[derive(Deserialize)]
+struct CoverPreviewQuery {
+    template_id: Option<String>,
+}
+
+async fn cover_preview(
+    State(app): S,
+    Path(name): Path<String>,
+    Query(q): Query<CoverPreviewQuery>,
+) -> Result<Response> {
+    let template_id = match q.template_id {
+        Some(v) => Some(
+            v.parse::<i64>()
+                .map_err(|_| Error::Bad("template_id 无效".into()))?,
+        ),
+        None => None,
+    };
+    let jpeg = app.cover_preview(&name, template_id)?;
     Ok((
         [
             (header::CONTENT_TYPE, "image/jpeg"),
@@ -1193,8 +1296,8 @@ async fn delete_cover_bg(State(app): S, Path(name): Path<String>) -> Result<Stat
         .map(|_| StatusCode::NO_CONTENT)
 }
 
-async fn list_templates(State(app): S) -> Result<Json<Vec<db::Template>>> {
-    Ok(Json(db::templates(&app.db())?))
+async fn list_templates(State(app): S) -> Result<Json<Vec<TemplateView>>> {
+    app.template_views().map(Json)
 }
 
 async fn create_template(
@@ -1205,8 +1308,8 @@ async fn create_template(
     Ok((StatusCode::CREATED, Json(json!({ "id": id }))))
 }
 
-async fn get_template(State(app): S, Path(id): Path<i64>) -> Result<Json<db::Template>> {
-    app.get_template(id).map(Json)
+async fn get_template(State(app): S, Path(id): Path<i64>) -> Result<Json<TemplateView>> {
+    app.template_view(id).map(Json)
 }
 
 async fn put_template(
@@ -1220,6 +1323,32 @@ async fn put_template(
 
 async fn delete_template(State(app): S, Path(id): Path<i64>) -> Result<StatusCode> {
     app.delete_template(id).map(|_| StatusCode::NO_CONTENT)
+}
+
+async fn template_cover_preview(State(app): S, Path(id): Path<i64>) -> Result<Response> {
+    let jpeg = app.template_cover_preview(id)?;
+    Ok((
+        [
+            (header::CONTENT_TYPE, "image/jpeg"),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
+        jpeg,
+    )
+        .into_response())
+}
+
+async fn put_template_cover_bg(
+    State(app): S,
+    Path(id): Path<i64>,
+    body: axum::body::Bytes,
+) -> Result<StatusCode> {
+    app.set_template_cover_bg(id, Some(&body))
+        .map(|_| StatusCode::NO_CONTENT)
+}
+
+async fn delete_template_cover_bg(State(app): S, Path(id): Path<i64>) -> Result<StatusCode> {
+    app.set_template_cover_bg(id, None)
+        .map(|_| StatusCode::NO_CONTENT)
 }
 
 async fn list_accounts(State(app): S) -> Result<Json<Vec<db::AccountInfo>>> {
@@ -1702,6 +1831,185 @@ mod tests {
             [0, 0, 0]
         );
         assert_ne!(black, with_bg);
+    }
+
+    #[tokio::test]
+    async fn template_cover_bg_defaults_and_room_overrides_via_api() {
+        let (base, app, _) = serve().await;
+        let mut c = Client {
+            base: base.clone(),
+            http: reqwest::Client::new(),
+            cookie: None,
+        };
+        c.login("pw").await;
+        let cookie = c.cookie.clone().unwrap();
+        let send = |method: Method, path: &str, body: Vec<u8>| {
+            c.http
+                .request(method, format!("{base}{path}"))
+                .header("cookie", &cookie)
+                .body(body)
+                .send()
+        };
+        let jpeg = |w, h, v: u8| {
+            let mut out = Vec::new();
+            image::codecs::jpeg::JpegEncoder::new(&mut out)
+                .encode_image(&image::RgbImage::from_pixel(w, h, image::Rgb([v, v, v])))
+                .unwrap();
+            out
+        };
+        let corner = |bytes: &[u8]| {
+            image::load_from_memory(bytes)
+                .unwrap()
+                .to_rgb8()
+                .get_pixel(5, 5)
+                .0[0]
+        };
+
+        // 初始：模板和房间都没设背景，均为黑底
+        let (_, tpl) = c.call(Method::GET, "/api/templates/1", None).await;
+        assert_eq!(tpl["cover_bg"], false);
+        let init_tpl_cover = send(Method::GET, "/api/templates/1/cover", vec![])
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap();
+        assert_eq!(corner(&init_tpl_cover), 0);
+
+        // 校验错误尺寸 400、不存在的模板 404
+        assert_eq!(
+            send(Method::PUT, "/api/templates/1/cover", jpeg(100, 100, 120))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            send(Method::PUT, "/api/templates/99/cover", jpeg(1146, 717, 120))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::NOT_FOUND
+        );
+
+        // 设置模板默认背景（亮度 120）-> 模板和房间预览都继承它
+        assert_eq!(
+            send(Method::PUT, "/api/templates/1/cover", jpeg(1146, 717, 120))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::NO_CONTENT
+        );
+        let (_, tpls) = c.call(Method::GET, "/api/templates", None).await;
+        assert_eq!(tpls[0]["cover_bg"], true);
+        let tpl_bytes = send(Method::GET, "/api/templates/1/cover", vec![])
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap();
+        assert!((110..=130).contains(&corner(&tpl_bytes)));
+        let inherited = send(Method::GET, "/api/rooms/r/cover", vec![])
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap();
+        assert!((110..=130).contains(&corner(&inherited)), "房间继承模板背景");
+
+        // 新建第二个无背景模板，房间未保存前用 ?template_id= 预览应为黑底
+        let mut t2 = app.get_template(1).unwrap();
+        t2.name = "纯黑模板".into();
+        let t2_id = db::insert_template(&app.db(), &t2).unwrap();
+        let preview_other = send(
+            Method::GET,
+            &format!("/api/rooms/r/cover?template_id={t2_id}"),
+            vec![],
+        )
+        .await
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap();
+        assert_eq!(corner(&preview_other), 0);
+        // 合法百分号编码的 template_id=%31 正常生效
+        let encoded_ok = send(Method::GET, "/api/rooms/r/cover?template_id=%31", vec![])
+            .await
+            .unwrap();
+        assert_eq!(encoded_ok.status(), StatusCode::OK);
+        assert!((110..=130).contains(&corner(&encoded_ok.bytes().await.unwrap())));
+        // 无效的 template_id（非数字或裸键）返回 400，不存在的 template_id 返回 404
+        assert_eq!(
+            send(Method::GET, "/api/rooms/r/cover?template_id=abc", vec![])
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            send(Method::GET, "/api/rooms/r/cover?template_id", vec![])
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            send(Method::GET, "/api/rooms/r/cover?template_id=999", vec![])
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::NOT_FOUND
+        );
+
+        // 房间上传 override（亮度 210）-> 覆盖模板背景
+        assert_eq!(
+            send(Method::PUT, "/api/rooms/r/cover", jpeg(1146, 717, 210))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::NO_CONTENT
+        );
+        let overridden = send(Method::GET, "/api/rooms/r/cover", vec![])
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap();
+        assert!((200..=220).contains(&corner(&overridden)), "房间覆盖模板背景");
+
+        // 删掉房间 override -> 回退到模板默认背景（亮度 120）
+        assert_eq!(
+            send(Method::DELETE, "/api/rooms/r/cover", vec![])
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::NO_CONTENT
+        );
+        let fallback = send(Method::GET, "/api/rooms/r/cover", vec![])
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap();
+        assert!((110..=130).contains(&corner(&fallback)), "清掉房间覆盖后回退模板默认");
+
+        // 删掉模板默认背景 -> 回退纯黑
+        assert_eq!(
+            send(Method::DELETE, "/api/templates/1/cover", vec![])
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::NO_CONTENT
+        );
+        let (_, tpl_after) = c.call(Method::GET, "/api/templates/1", None).await;
+        assert_eq!(tpl_after["cover_bg"], false);
+        let black_again = send(Method::GET, "/api/rooms/r/cover", vec![])
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap();
+        assert_eq!(corner(&black_again), 0, "模板与房间均未设时为纯黑底");
     }
 
     #[tokio::test]

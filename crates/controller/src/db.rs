@@ -263,6 +263,18 @@ const MIGRATION_23: &str = "
 ALTER TABLE parts ADD COLUMN session TEXT;
 ";
 
+/// 迁移 24（23 → 24）：模板的默认封面背景，控制台裁好的 1146×717 JPEG。
+/// 房间单独设了封面背景（`cover_bgs`）时覆盖它，都没设则纯黑底；模板删除时级联清理。
+/// 同时记录模板自增序号，避免删除最大 id 模板后被新建模板复用。
+const MIGRATION_24: &str = "
+CREATE TABLE template_cover_bgs (
+  template_id INTEGER PRIMARY KEY REFERENCES templates(id) ON DELETE CASCADE,
+  jpeg BLOB NOT NULL
+);
+CREATE TABLE template_id_seq (last_id INTEGER NOT NULL);
+INSERT INTO template_id_seq(last_id) SELECT COALESCE(MAX(id), 0) FROM templates;
+";
+
 /// 房间文件名模板的默认值，同 biliup 生产上的 `filename_prefix`。与迁移 4 的列默认值一致。
 pub const DEFAULT_FILENAME: &str = "{streamer} %Y-%m-%d %H{colon}%M{colon}%S";
 
@@ -271,7 +283,7 @@ fn default_filename() -> String {
 }
 
 /// 迁移 1 之后的各步，第 i 个把 `user_version` 从 i + 1 升到 i + 2。
-const LATER: [&str; 22] = [
+const LATER: [&str; 23] = [
     MIGRATION_2,
     MIGRATION_3,
     MIGRATION_4,
@@ -294,6 +306,7 @@ const LATER: [&str; 22] = [
     MIGRATION_21,
     MIGRATION_22,
     MIGRATION_23,
+    MIGRATION_24,
 ];
 const VERSION: i64 = LATER.len() as i64 + 1;
 const MACHINES_VERSION: i64 = 9;
@@ -664,6 +677,54 @@ pub fn set_cover_bg(conn: &Connection, room: &str, jpeg: Option<&[u8]>) -> Resul
     Ok(())
 }
 
+/// 模板的默认封面背景 JPEG，没传过为空。
+pub fn template_cover_bg(conn: &Connection, template_id: i64) -> Result<Option<Vec<u8>>> {
+    conn.query_row(
+        "SELECT jpeg FROM template_cover_bgs WHERE template_id = ?1",
+        [template_id],
+        |r| r.get(0),
+    )
+    .optional()
+}
+
+/// 有默认封面背景的模板 id。
+pub fn cover_bg_templates(conn: &Connection) -> Result<std::collections::HashSet<i64>> {
+    let mut stmt = conn.prepare("SELECT template_id FROM template_cover_bgs")?;
+    stmt.query_map([], |r| r.get(0))?.collect()
+}
+
+/// 设置或去掉（`None`）模板的默认封面背景。
+pub fn set_template_cover_bg(
+    conn: &Connection,
+    template_id: i64,
+    jpeg: Option<&[u8]>,
+) -> Result<()> {
+    match jpeg {
+        Some(j) => conn.execute(
+            "INSERT INTO template_cover_bgs(template_id, jpeg) VALUES (?1, ?2)
+             ON CONFLICT(template_id) DO UPDATE SET jpeg = ?2",
+            params![template_id, j],
+        ),
+        None => conn.execute(
+            "DELETE FROM template_cover_bgs WHERE template_id = ?1",
+            [template_id],
+        ),
+    }?;
+    Ok(())
+}
+
+/// 房间实际生效的封面背景：房间单独设置优先，其次模板默认背景，都没设为空（纯黑底）。
+pub fn effective_cover_bg(
+    conn: &Connection,
+    room: &str,
+    template_id: i64,
+) -> Result<Option<Vec<u8>>> {
+    if let Some(bg) = cover_bg(conn, room)? {
+        return Ok(Some(bg));
+    }
+    template_cover_bg(conn, template_id)
+}
+
 /// 按给的顺序重排；没列到的房间排在后面、保持原有先后。
 pub fn order_rooms(conn: &mut Connection, names: &[String]) -> Result<()> {
     let tx = conn.transaction()?;
@@ -787,12 +848,20 @@ fn template_id(conn: &Connection, name: &str) -> Result<Option<i64>> {
     .optional()
 }
 
-/// 新建，返回 id（忽略 `t.id`）。
+/// 新建，返回 id（忽略 `t.id`）。id 单调递增不复用已删除模板的 id。
 pub fn insert_template(conn: &Connection, t: &Template) -> Result<i64> {
+    let id: i64 = conn.query_row(
+        "UPDATE template_id_seq
+           SET last_id = MAX(last_id, COALESCE((SELECT MAX(id) FROM templates), 0)) + 1
+         RETURNING last_id",
+        [],
+        |r| r.get(0),
+    )?;
     conn.execute(
-        "INSERT INTO templates(name, account_id, title, \"desc\", tid, tag, copyright, source,
-           is_only_self, no_disturbance, human_type2) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+        "INSERT INTO templates(id, name, account_id, title, \"desc\", tid, tag, copyright, source,
+           is_only_self, no_disturbance, human_type2) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
         params![
+            id,
             t.name,
             t.account_id,
             t.title,
@@ -806,7 +875,7 @@ pub fn insert_template(conn: &Connection, t: &Template) -> Result<i64> {
             t.human_type2
         ],
     )?;
-    Ok(conn.last_insert_rowid())
+    Ok(id)
 }
 
 /// 按 `t.id` 整行替换，返回是否有这一行。
@@ -3018,5 +3087,56 @@ pub mod tests {
         let a2 = archive(&conn2, 2).unwrap();
         assert_eq!(a2.parts.len(), 1);
         assert_eq!(a2.source_url.as_deref(), Some(u1));
+    }
+
+    #[test]
+    fn template_cover_bg_fallback_priority_and_cascade_delete() {
+        let conn = mem();
+        // 默认都没有设置 -> None（纯黑）
+        assert_eq!(effective_cover_bg(&conn, "r", 1).unwrap(), None);
+        assert!(cover_bg_templates(&conn).unwrap().is_empty());
+
+        // 设置模板默认背景 -> 房间继承模板背景
+        let tpl_bg = b"tpl-jpeg".to_vec();
+        set_template_cover_bg(&conn, 1, Some(&tpl_bg)).unwrap();
+        assert_eq!(template_cover_bg(&conn, 1).unwrap(), Some(tpl_bg.clone()));
+        assert!(cover_bg_templates(&conn).unwrap().contains(&1));
+        assert_eq!(
+            effective_cover_bg(&conn, "r", 1).unwrap(),
+            Some(tpl_bg.clone())
+        );
+
+        // 房间设置 override -> 优先用房间背景
+        let room_bg = b"room-jpeg".to_vec();
+        set_cover_bg(&conn, "r", Some(&room_bg)).unwrap();
+        assert_eq!(
+            effective_cover_bg(&conn, "r", 1).unwrap(),
+            Some(room_bg.clone())
+        );
+
+        // 清掉房间 override -> 回退到模板背景
+        set_cover_bg(&conn, "r", None).unwrap();
+        assert_eq!(
+            effective_cover_bg(&conn, "r", 1).unwrap(),
+            Some(tpl_bg.clone())
+        );
+
+        // 清掉模板背景 -> 两者均为空，回退 None（纯黑）
+        set_template_cover_bg(&conn, 1, None).unwrap();
+        assert_eq!(effective_cover_bg(&conn, "r", 1).unwrap(), None);
+        assert!(cover_bg_templates(&conn).unwrap().is_empty());
+
+        // 删除模板时级联清理 template_cover_bgs，且后续新建模板不复用已删除的最大 id
+        let mut tpl2 = template(&conn, 1).unwrap().unwrap();
+        tpl2.name = "可删模板".into();
+        let id2 = insert_template(&conn, &tpl2).unwrap();
+        set_template_cover_bg(&conn, id2, Some(&tpl_bg)).unwrap();
+        assert!(template_cover_bg(&conn, id2).unwrap().is_some());
+        assert!(delete_template(&conn, id2).unwrap());
+        assert_eq!(template_cover_bg(&conn, id2).unwrap(), None);
+
+        tpl2.name = "重建模板".into();
+        let id3 = insert_template(&conn, &tpl2).unwrap();
+        assert!(id3 > id2, "删除最大 id 模板后新建不复用旧 id: {id2} -> {id3}");
     }
 }

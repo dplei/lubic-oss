@@ -2277,7 +2277,7 @@ impl App {
                 continue; // 同账号刚投过，下个周期再投
             }
             let mut studio = render(&room, &tpl, &archive, self.tz);
-            let bg = db::cover_bg(&self.db(), &room.name)?;
+            let bg = db::effective_cover_bg(&self.db(), &room.name, tpl.id)?;
             studio.cover = upload_cover(&*bili, &room, &archive, bg.as_deref(), self.tz).await;
             if !db::begin_submit(&self.db(), id)? {
                 continue; // 准备期间在控制台丢弃了
@@ -2471,7 +2471,7 @@ impl App {
 const SEASON_TRIES: u32 = 5;
 const SEASON_RETRY_MS: i64 = 30_000;
 
-/// 生成并上传自动封面（垫上房间的封面背景，没有就黑底），返回图片 URL；失败只记警告、返回空（由 B 站截帧），不挡投稿。
+/// 生成并上传自动封面（优先房间的封面背景，其次模板默认背景，都没设就黑底），返回图片 URL；失败只记警告、返回空（由 B 站截帧），不挡投稿。
 async fn upload_cover(
     bili: &dyn Bili,
     room: &db::Room,
@@ -5922,6 +5922,78 @@ pub mod tests {
             .map(|s| s.title.clone())
             .collect();
         assert!(titles.iter().all(|t| t.starts_with("r-")), "{titles:?}");
+    }
+
+    #[tokio::test]
+    async fn cover_precedence_room_override_over_template_over_black() {
+        let (app, fake) = test_app();
+        let started = 1_761_220_800_000;
+        let time = at_tz(started, app.tz)
+            .format(cover::TIME_FORMAT)
+            .to_string();
+        let solid = |rgb: [u8; 3]| {
+            let mut out = Vec::new();
+            image::codecs::jpeg::JpegEncoder::new(&mut out)
+                .encode_image(&image::RgbImage::from_pixel(
+                    cover::WIDTH,
+                    cover::HEIGHT,
+                    image::Rgb(rgb),
+                ))
+                .unwrap();
+            out
+        };
+        let tpl_bg = solid([60, 120, 180]);
+        let room_bg = solid([200, 100, 50]);
+        let submit = |session: &str, part: &str| {
+            let evs = [
+                opened(part, session, started),
+                closed(part, session, started + 1),
+                uploaded(part),
+                ended(session, started + 2),
+            ];
+            db::apply_all(&mut app.db(), "a", &evs).unwrap();
+        };
+
+        // 1. 模板与房间都未设 -> 纯黑底
+        submit("s1", "p1");
+        app.submit_ready().await.unwrap();
+
+        // 2. 设置模板默认背景 -> 使用模板背景
+        db::set_template_cover_bg(&app.db(), 1, Some(&tpl_bg)).unwrap();
+        submit("s2", "p2");
+        skip_submit_spacing(&app);
+        app.submit_ready().await.unwrap();
+
+        // 3. 房间再设 override -> 使用房间背景
+        db::set_cover_bg(&app.db(), "r", Some(&room_bg)).unwrap();
+        submit("s3", "p3");
+        skip_submit_spacing(&app);
+        app.submit_ready().await.unwrap();
+
+        // 4. 清掉房间 override -> 回退模板背景
+        db::set_cover_bg(&app.db(), "r", None).unwrap();
+        submit("s4", "p4");
+        skip_submit_spacing(&app);
+        app.submit_ready().await.unwrap();
+
+        let covers = fake.covers.lock().unwrap().clone();
+        assert_eq!(covers.len(), 4);
+        assert_eq!(covers[0], cover::render(None, &["r", &time]), "都没设用纯黑");
+        assert_eq!(
+            covers[1],
+            cover::render(Some(&tpl_bg), &["r", &time]),
+            "房间未设用模板默认"
+        );
+        assert_eq!(
+            covers[2],
+            cover::render(Some(&room_bg), &["r", &time]),
+            "房间设了覆盖模板"
+        );
+        assert_eq!(
+            covers[3],
+            cover::render(Some(&tpl_bg), &["r", &time]),
+            "清掉房间覆盖后回退模板默认"
+        );
     }
 
     /// 文件名模板与显示名随录制任务经 `/v1/watch` 下发；显示名空着时 `{streamer}` 用房间名。
