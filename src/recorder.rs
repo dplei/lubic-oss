@@ -349,7 +349,7 @@ struct RecordOnceOutcome {
 
 fn is_formal_recording(config: &RecordConfig) -> bool {
     config.events.is_some()
-        && !(config.staging.is_some() && !config.pace.as_ref().is_some_and(|p| p.formal()))
+        && (config.staging.is_none() || config.pace.as_ref().is_some_and(|p| p.formal()))
 }
 
 fn quality_upgrade_needed(stream: &LiveStream, config: &RecordConfig) -> Option<usize> {
