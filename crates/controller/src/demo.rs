@@ -93,7 +93,15 @@ fn session(
         let at = start + i as i64 * HOUR;
         events.push(part_event(room, key, &id, at, false, title, source_url));
         if !(live && i + 1 == parts) {
-            events.push(part_event(room, key, &id, at + HOUR, true, title, source_url));
+            events.push(part_event(
+                room,
+                key,
+                &id,
+                at + HOUR,
+                true,
+                title,
+                source_url,
+            ));
         }
         if i < uploaded_n {
             events.push(uploaded(&id));

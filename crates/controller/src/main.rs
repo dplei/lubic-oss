@@ -5978,7 +5978,11 @@ pub mod tests {
 
         let covers = fake.covers.lock().unwrap().clone();
         assert_eq!(covers.len(), 4);
-        assert_eq!(covers[0], cover::render(None, &["r", &time]), "都没设用纯黑");
+        assert_eq!(
+            covers[0],
+            cover::render(None, &["r", &time]),
+            "都没设用纯黑"
+        );
         assert_eq!(
             covers[1],
             cover::render(Some(&tpl_bg), &["r", &time]),

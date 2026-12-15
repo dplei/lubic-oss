@@ -524,6 +524,7 @@ impl App {
         Ok(n)
     }
 
+    #[cfg(test)]
     pub fn get_template(&self, id: i64) -> Result<db::Template> {
         db::template(&self.db(), id)?.ok_or(Error::NotFound)
     }
@@ -1915,7 +1916,10 @@ mod tests {
             .bytes()
             .await
             .unwrap();
-        assert!((110..=130).contains(&corner(&inherited)), "房间继承模板背景");
+        assert!(
+            (110..=130).contains(&corner(&inherited)),
+            "房间继承模板背景"
+        );
 
         // 新建第二个无背景模板，房间未保存前用 ?template_id= 预览应为黑底
         let mut t2 = app.get_template(1).unwrap();
@@ -1975,7 +1979,10 @@ mod tests {
             .bytes()
             .await
             .unwrap();
-        assert!((200..=220).contains(&corner(&overridden)), "房间覆盖模板背景");
+        assert!(
+            (200..=220).contains(&corner(&overridden)),
+            "房间覆盖模板背景"
+        );
 
         // 删掉房间 override -> 回退到模板默认背景（亮度 120）
         assert_eq!(
@@ -1991,7 +1998,10 @@ mod tests {
             .bytes()
             .await
             .unwrap();
-        assert!((110..=130).contains(&corner(&fallback)), "清掉房间覆盖后回退模板默认");
+        assert!(
+            (110..=130).contains(&corner(&fallback)),
+            "清掉房间覆盖后回退模板默认"
+        );
 
         // 删掉模板默认背景 -> 回退纯黑
         assert_eq!(

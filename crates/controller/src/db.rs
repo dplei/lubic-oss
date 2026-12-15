@@ -3137,6 +3137,9 @@ pub mod tests {
 
         tpl2.name = "重建模板".into();
         let id3 = insert_template(&conn, &tpl2).unwrap();
-        assert!(id3 > id2, "删除最大 id 模板后新建不复用旧 id: {id2} -> {id3}");
+        assert!(
+            id3 > id2,
+            "删除最大 id 模板后新建不复用旧 id: {id2} -> {id3}"
+        );
     }
 }

@@ -2,7 +2,11 @@
 
 ## 测试与验证
 
-- 提交或合入前需确保 `cargo test --workspace` 通过。
+- 提交或合入前需确保以下三项检查全部通过：
+  - `cargo fmt --all -- --check`
+  - `cargo clippy --workspace --all-targets -- -D warnings`
+  - `cargo test --workspace`
+- 本地可通过 `git config core.hooksPath tools/hooks` 启用轻量 `pre-commit` hook（提交包含 `.rs` 改动时自动检查 `cargo fmt`）。
 - 仓库 `main` 分支开启保护，所有改动通过 PR 合入。
 
 ## 收尾与 Demo 同步（Skill + Harness）
